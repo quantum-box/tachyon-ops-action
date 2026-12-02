@@ -10,16 +10,28 @@ const audience = 'tachyon-api/cloud-app-build'
 const mask = value => console.log(`::add-mask::${String(value).replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A')}`)
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-export async function validateLambdaZip(path, inspect = promisify(execFile)) {
+async function validateZip(path, inspect, limits) {
   // Read central-directory totals without extracting untrusted archive data.
   const options = {
     env: { PATH: process.env.PATH, LANG: 'C', LC_ALL: 'C' }, timeout: 30_000, maxBuffer: 32 * 1024,
   }
   const { stdout } = await inspect('unzip', ['-Z', '-t', path], options)
-  const summary = stdout.match(/^\d+ files?, (\d+) bytes uncompressed,/m)
-  if (!summary || BigInt(summary[1]) > 250n * 1024n * 1024n) throw new Error('Lambda ZIP exceeds the 250 MiB uncompressed limit or is invalid')
+  const summary = stdout.match(/^(\d+) files?, (\d+) bytes uncompressed,/m)
+  if (!summary || BigInt(summary[2]) > limits.bytes || (limits.files && Number(summary[1]) > limits.files)) throw new Error(limits.message)
   // Check decompression and CRC without writing repository-controlled paths.
   await inspect('unzip', ['-tqq', path], options)
+}
+
+export function validateLambdaZip(path, inspect = promisify(execFile)) {
+  return validateZip(path, inspect, { bytes: 250n * 1024n * 1024n, message: 'Lambda ZIP exceeds the 250 MiB uncompressed limit or is invalid' })
+}
+
+// Tachyon deploys Pages output itself and enforces the same limits again;
+// failing here keeps an oversized site from being uploaded at all. The
+// entry count includes directories, so it is looser than Pages' 20,000 files.
+export const PAGES_ZIP_MAX_BYTES = 100 * 1024 * 1024
+export function validatePagesZip(path, inspect = promisify(execFile)) {
+  return validateZip(path, inspect, { bytes: 256n * 1024n * 1024n, files: 40_000, message: 'Pages output exceeds 256 MiB uncompressed or 40,000 entries, or is invalid' })
 }
 
 export function apiOrigin(value) {
@@ -35,10 +47,15 @@ export const nodeProfile = Object.freeze({ kind: 'node_js', architecture: 'x86_6
 const elfMachines = { arm64: 183, x86_64: 62 }
 
 export function validateWorkload(workload, profile = nodeProfile) {
-  if (workload.deployment_target !== 'lambda' || workload.iac || workload.d1 || workload.callback || workload.supplemental_artifacts?.length) {
-    throw new Error('Only Lambda ZIP build workloads are supported')
+  // Pages output is deployed by Tachyon; D1 migrations already ran there.
+  const target = profile.kind === 'cloudflare_pages' ? 'cloudflare_pages' : 'lambda'
+  if (workload.deployment_target !== target || workload.iac || workload.d1 || workload.callback || workload.supplemental_artifacts?.length) {
+    throw new Error('Only Lambda ZIP and Cloudflare Pages build workloads are supported')
   }
-  if (profile.kind === 'node_js') {
+  if (profile.kind === 'cloudflare_pages') {
+    if (profile.architecture !== 'x86_64' || profile.output_base !== 'workspace') throw new Error('Invalid Cloudflare Pages build profile')
+    if (/^(\.\/)*\.open-next/.test(workload.artifact?.output_directory ?? '')) throw new Error('Workers bundles are not Pages output')
+  } else if (profile.kind === 'node_js') {
     if (workload.framework != null && workload.framework !== 'serverless_functions') {
       throw new Error('Only Node.js serverless function builds are supported')
     }
@@ -56,7 +73,7 @@ export function validateWorkload(workload, profile = nodeProfile) {
     throw new Error('A GitHub repository and exact commit SHA are required')
   }
   if (!workload.commands?.build || !workload.artifact?.output_directory) {
-    throw new Error('Explicit build command and ZIP output path are required')
+    throw new Error('Explicit build command and output path are required')
   }
   for (const item of workload.env ?? []) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(item.name) || typeof item.value !== 'string' || item.value_from != null) {
@@ -116,8 +133,8 @@ export function containerBuildArgs(checkout, cwd, workload, command, profile = n
     image = rustBuilderImage(options.rustImage)
     if (!options.toolsDir) throw new Error('A writable toolchain directory is required')
   } else {
-    const version = workload.commands.node_version || '22'
-    if (!['20', '22', '24'].includes(version)) throw new Error('Unsupported Node.js build version')
+    const version = workload.commands.node_version || '24'
+    if (!['22', '24'].includes(version)) throw new Error('Unsupported Node.js build version')
     image = `public.ecr.aws/sam/build-nodejs${version}.x:latest`
   }
   const vars = buildEnvironment(workload, {})
@@ -137,7 +154,26 @@ export function containerBuildArgs(checkout, cwd, workload, command, profile = n
   }
   args.push('--workdir', `/workspace/${relative(checkout, cwd)}`, '--env', 'HOME=/tmp', '--env', 'CI=true')
   for (const [name, value] of Object.entries(vars)) args.push('--env', `${name}=${value}`)
-  args.push('--entrypoint', '/bin/bash', image, '--noprofile', '--norc', '-eo', 'pipefail', '-c', command)
+  // SAM can lag a security release. Stage only the checksum-verified Node
+  // executable in the private writable tmpfs; keep the SAM build toolchain.
+  const patchVersion = workload.commands.node_version === '22' ? '22.23.4' : '24.22.1'
+  const runtimeSetup = `
+set -eo pipefail
+if [ "$(node --version)" != "v${patchVersion}" ]; then
+  runtime_dir="$(mktemp -d /tmp/tachyon-node.XXXXXX)"
+  archive="node-v${patchVersion}-linux-x64.tar.xz"
+  base="https://nodejs.org/dist/v${patchVersion}"
+  curl -fsSL "$base/$archive" -o "$runtime_dir/node.tar.xz"
+  curl -fsSL "$base/SHASUMS256.txt" -o "$runtime_dir/SHASUMS256.txt"
+  (cd "$runtime_dir"; grep "  $archive$" SHASUMS256.txt | sed 's/  .*/  node.tar.xz/' > checksum; test -s checksum; sha256sum -c checksum)
+  mkdir "$runtime_dir/bin"
+  tar -xJf "$runtime_dir/node.tar.xz" -C "$runtime_dir/bin" --strip-components=2 "node-v${patchVersion}-linux-x64/bin/node"
+  export PATH="$runtime_dir/bin:$PATH"
+fi
+test "$(node --version)" = "v${patchVersion}"
+`
+  const checkedCommand = rust ? command : `${runtimeSetup}\n${command}`
+  args.push('--entrypoint', '/bin/bash', image, '--noprofile', '--norc', '-eo', 'pipefail', '-c', checkedCommand)
   return args
 }
 
@@ -244,14 +280,17 @@ export async function run(env = process.env, http = fetch, runtime = {}) {
     }
     const output = await containedPath(profile.output_base === 'checkout' ? checkout : cwd, workload.artifact.output_directory)
     if (rust) await verifyBootstrap(output, profile.architecture)
+    const pages = profile.kind === 'cloudflare_pages'
     let zip = output
     if ((await stat(output)).isDirectory()) {
       zip = join(workspace, 'artifact.zip')
+      // -y stores links as links; following them on the host could pull
+      // runner files into a public site. Tachyon refuses link entries.
       await exec('zip', ['-q', '-r', '-y', zip, '.'], { cwd: output, env: checkoutEnv })
-    } else if (!output.endsWith('.zip')) throw new Error('Artifact must be a directory or ZIP file')
+    } else if (pages || !output.endsWith('.zip')) throw new Error(pages ? 'Pages output must be a directory' : 'Artifact must be a directory or ZIP file')
     const size = (await stat(zip)).size
-    if (size === 0 || size > 512 * 1024 * 1024) throw new Error('Invalid ZIP artifact size')
-    await validateLambdaZip(zip)
+    if (size === 0 || size > (pages ? PAGES_ZIP_MAX_BYTES : 512 * 1024 * 1024)) throw new Error('Invalid ZIP artifact size')
+    await (pages ? validatePagesZip(zip) : validateLambdaZip(zip))
     // Session credentials may expire while a long build runs; obtain a fresh
     // presigned URL only when the artifact is ready to upload.
     const refreshed = await requestWithRetry('workload')

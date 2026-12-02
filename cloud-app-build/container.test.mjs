@@ -19,13 +19,13 @@ test('real container cannot read host OIDC environment or Docker socket', { time
     /tmp/native
     node -e 'require("fs").writeFileSync("result.json", JSON.stringify({node:process.versions.node,value:process.env.APP_VALUE,glibc:process.report.getReport().header.glibcVersionRuntime}))'
   `
-  const args = containerBuildArgs(root, root, { commands: { node_version: '22' }, env: [{ name: 'APP_VALUE', value: 'inside' }] }, command)
+  const args = containerBuildArgs(root, root, { commands: { node_version: '24' }, env: [{ name: 'APP_VALUE', value: 'inside' }] }, command)
   await promisify(execFile)('docker', args, {
     env: { ...process.env, ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'tachyon-test-host-secret', TACHYON_BUILD_GITHUB_TOKEN: 'tachyon-test-host-secret' },
     timeout: 350_000,
   })
   const result = JSON.parse(await readFile(join(root, 'result.json'), 'utf8'))
-  assert.ok(result.node.startsWith('22.'))
+  assert.ok(result.node === '24.22.1')
   assert.equal(result.value, 'inside')
   assert.equal(result.glibc, '2.34')
 })
