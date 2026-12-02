@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { chmod, mkdtemp, mkdir, symlink, realpath, stat, writeFile } from 'node:fs/promises'
 import { availableParallelism, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { apiOrigin, buildEnvironment, containerBuildArgs, containedPath, maskedEnvValues, rustBuilderImage, validateLambdaZip, validateWorkload, verifyBootstrap, run } from './run.mjs'
+import { apiOrigin, buildEnvironment, containerBuildArgs, containedPath, maskedEnvValues, rustBuilderImage, validateLambdaZip, validatePagesZip, validateWorkload, verifyBootstrap, run } from './run.mjs'
 
 const workload = () => ({
   deployment_target: 'lambda', source: { repository_url: 'https://github.com/acme/app', commit_sha: 'a'.repeat(40) },
@@ -16,6 +16,13 @@ const cargoWorkload = () => ({
   ...workload(), framework: 'cargo_lambda', workspace: { root_directory: 'apps/api' },
   commands: { install: 'rustup show', build: 'cargo lambda build --release --arm64', binary: 'lambda-api' },
   artifact: { output_directory: 'target/lambda/lambda-api' },
+})
+const pagesProfile = () => ({ kind: 'cloudflare_pages', architecture: 'x86_64', output_base: 'workspace', cache_scope: 'production' })
+const pagesWorkload = () => ({
+  ...workload(), deployment_target: 'cloudflare_pages', framework: 'next_js',
+  commands: { install: 'npm ci', build: 'npm run pages:build', node_version: '22' },
+  artifact: { output_directory: 'dist' },
+  env: [{ name: 'NEXT_PUBLIC_TEST_USERNAME', value: 'demo@example.com' }],
 })
 // Minimal ELF64 little-endian header with the given e_machine.
 const elf = machine => {
@@ -68,7 +75,7 @@ test('checkout paths reject traversal, absolute paths, and symlink escapes', asy
   await assert.rejects(containedPath(checkout, 'outside'))
 })
 
-async function simulatedRun(failBuild, faults = [], uploadFault = null, completionResponse = null, cargo = null) {
+async function simulatedRun(failBuild, faults = [], uploadFault = null, completionResponse = null, cargo = null, pages = false) {
   const requests = []
   const commands = []
   const waits = []
@@ -89,7 +96,7 @@ async function simulatedRun(failBuild, faults = [], uploadFault = null, completi
       const fault = faults.shift()
       if (fault.status) return new Response(null, { status: fault.status, headers: { 'Retry-After': '3' } })
     }
-    if (String(url).endsWith('/workload')) return Response.json({ ...(cargo ? { workload: cargoWorkload(), profile: cargoProfile() } : { workload: workload() }), upload_url: 'https://s3.example.com/artifact.zip?signature=secret', uploaded_artifact_size: uploadedSize })
+    if (String(url).endsWith('/workload')) return Response.json({ ...(cargo ? { workload: cargoWorkload(), profile: cargoProfile() } : pages ? { workload: pagesWorkload(), profile: pagesProfile() } : { workload: workload() }), upload_url: 'https://s3.example.com/artifact.zip?signature=secret', uploaded_artifact_size: uploadedSize })
     if (String(url).endsWith('/complete') && completionResponse) return completionResponse(options)
     if (options.method === 'PUT') {
       for await (const chunk of options.body) assert.ok(chunk.length > 0)
@@ -109,7 +116,7 @@ async function simulatedRun(failBuild, faults = [], uploadFault = null, completi
       assert.ok(args.includes('--platform=linux/amd64'))
       assert.ok(args.includes('--security-opt=no-new-privileges'))
       assert.ok(args.includes('--read-only'))
-      assert.ok(args.includes(cargo ? rustImage : 'public.ecr.aws/sam/build-nodejs22.x:latest'))
+      assert.ok(args.includes(cargo ? rustImage : `public.ecr.aws/sam/build-nodejs${pages ? '22' : '24'}.x:latest`))
       assert.equal(args.some(arg => /checkout-secret|request-secret|docker.sock|--pid=host|--privileged/.test(arg)), false)
       if (failBuild) throw new Error('Compiler failed')
       if (cargo) {
@@ -120,7 +127,7 @@ async function simulatedRun(failBuild, faults = [], uploadFault = null, completi
           await mkdir(output, { recursive: true })
           await writeFile(join(output, 'bootstrap'), elf(cargo.machine), { mode: 0o755 })
         }
-      } else await mkdir(join(options.cwd, 'dist'))
+      } else await mkdir(join(options.cwd, 'dist'), { recursive: pages })
     }
     if (command === 'git' && args[0] === 'checkout' && cargo) await mkdir(join(options.cwd, 'apps/api'), { recursive: true })
     if (command === 'zip') {
@@ -323,4 +330,54 @@ test('only env values long enough to be sensitive are masked', () => {
   ] }
   assert.deepEqual(maskedEnvValues(workload), ['https://api.example.com', '12345678'])
   assert.deepEqual(maskedEnvValues({}), [])
+})
+
+
+test('managed SAM runtime stages the exact patched executable before workload commands', () => {
+  const args = containerBuildArgs('/source', '/source', workload(), 'echo workload')
+  const script = args.at(-1)
+  assert.ok(script.includes('set -eo pipefail'))
+  assert.ok(script.includes('https://nodejs.org/dist/v24.22.1'))
+  assert.ok(script.includes('sha256sum -c checksum'))
+  assert.ok(script.includes('test "$(node --version)" = "v24.22.1"'))
+  assert.ok(script.indexOf('sha256sum -c checksum') < script.indexOf('echo workload'))
+  assert.throws(() => containerBuildArgs('/source', '/source', { ...workload(), commands: { node_version: '20' } }, 'echo workload'), /Unsupported/)
+})
+
+
+test('Pages workloads must match the Pages profile and never carry D1 or Workers output', () => {
+  validateWorkload(pagesWorkload(), pagesProfile())
+  assert.throws(() => validateWorkload(pagesWorkload()))
+  assert.throws(() => validateWorkload(workload(), pagesProfile()))
+  for (const mutation of [
+    { d1: { bindings: [] } },
+    { callback: { url: 'https://evil.test' } },
+    { deployment_target: 'cloudflare_workers' },
+    { artifact: { output_directory: '.open-next/assets' } },
+    { artifact: { output_directory: './.open-next' } },
+  ]) {
+    assert.throws(() => validateWorkload({ ...pagesWorkload(), ...mutation }, pagesProfile()))
+  }
+  for (const mutation of [{ architecture: 'arm64' }, { output_base: 'checkout' }]) {
+    assert.throws(() => validateWorkload(pagesWorkload(), { ...pagesProfile(), ...mutation }))
+  }
+})
+
+test('Pages ZIP limits are checked before upload', async () => {
+  await validatePagesZip('fixture', async () => ({ stdout: '40000 files, 268435456 bytes uncompressed, 12 bytes compressed: 99.9%' }))
+  for (const stdout of ['40001 files, 12 bytes uncompressed, 12 bytes compressed: 0.0%', '1 file, 268435457 bytes uncompressed, 12 bytes compressed: 99.9%', 'invalid']) {
+    await assert.rejects(validatePagesZip('fixture', async () => ({ stdout })), /Pages output/)
+  }
+})
+
+test('Pages run zips the output directory in the Node container and reports success', async () => {
+  const { requests, commands, error } = await simulatedRun(false, [], null, null, null, true)
+  assert.ifError(error)
+  const docker = commands.filter(c => c.command === 'docker')
+  assert.equal(docker.length, 2)
+  assert.ok(docker[1].args.includes('public.ecr.aws/sam/build-nodejs22.x:latest'))
+  assert.ok(docker[1].args.includes('NEXT_PUBLIC_TEST_USERNAME=demo@example.com'))
+  assert.ok(commands.find(c => c.command === 'zip').args.includes('-y'))
+  assert.equal(requests.filter(r => r.options.method === 'PUT').length, 1)
+  assert.equal(JSON.parse(requests.find(r => r.url.endsWith('/complete')).options.body).success, true)
 })
